@@ -14922,6 +14922,34 @@ static int __wlan_hdd_cfg80211_connect( struct wiphy *wiphy,
                    "%s: HDD context is not valid", __func__);
         return status;
     }
+    if (pAdapter->device_mode == WLAN_HDD_INFRA_STATION &&
+        pAdapter->quark_mac_session_pending) {
+        hdd_wext_state_t *wext;
+
+        status = wlan_hdd_try_disconnect(pAdapter);
+        if (status < 0)
+            return status;
+
+        if (test_bit(SME_SESSION_OPENED, &pAdapter->event_flags)) {
+            hdd_stop_adapter(pHddCtx, pAdapter, VOS_TRUE);
+            if (test_bit(SME_SESSION_OPENED, &pAdapter->event_flags)) {
+                pr_err("quark_wifi_mac_reopen: old session did not close\n");
+                return -EIO;
+            }
+        }
+
+        hdd_deinit_adapter(pHddCtx, pAdapter, true);
+        memset(&pAdapter->sessionCtx, 0, sizeof(pAdapter->sessionCtx));
+        status = vos_status_to_os_return(hdd_init_station_mode(pAdapter));
+        if (status) {
+            pr_err("quark_wifi_mac_reopen: session init failed: %d\n", status);
+            return status;
+        }
+        wext = WLAN_HDD_GET_WEXT_STATE_PTR(pAdapter);
+        wext->roamProfile.pAddIEScan = pAdapter->scan_info.scanAddIE.addIEdata;
+        wext->roamProfile.nAddIEScanLength = pAdapter->scan_info.scanAddIE.length;
+        pAdapter->quark_mac_session_pending = false;
+    }
 #ifdef WLAN_FEATURE_ROAM_OFFLOAD
     /* Supplicant indicate its decision to offload key management
      * by setting the third bit in flags in case of Secure connection

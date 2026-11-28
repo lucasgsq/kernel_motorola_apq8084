@@ -828,6 +828,7 @@ struct hdd_adapter_s
 
    /** Current MAC Address for the adapter  */
    v_MACADDR_t macAddressCurrent;
+   bool quark_mac_session_pending;
 
    /**Event Flags*/
    unsigned long event_flags;

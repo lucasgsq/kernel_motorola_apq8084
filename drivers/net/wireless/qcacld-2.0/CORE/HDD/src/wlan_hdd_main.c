@@ -7422,6 +7422,11 @@ static int __hdd_set_mac_address(struct net_device *dev, void *addr)
    ENTER();
 
    memcpy(&pAdapter->macAddressCurrent, psta_mac_addr->sa_data, ETH_ALEN);
+   if (pAdapter->device_mode == WLAN_HDD_INFRA_STATION &&
+       test_bit(SME_SESSION_OPENED, &pAdapter->event_flags) &&
+       memcmp(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN))
+      pAdapter->quark_mac_session_pending = true;
+
    memcpy(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN);
 
    EXIT();
