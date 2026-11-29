@@ -7184,8 +7184,12 @@ static int __hdd_stop(struct net_device *dev)
       }
    }
 
-   if (TRUE == enter_standby)
+   if (pAdapter->quark_mac_reset_pending) {
+      pAdapter->quark_mac_reset_pending = false;
+      pr_info("quark_wifi_sta_mac_reset: driver unload skipped\n");
+   } else if (TRUE == enter_standby) {
       wlan_hdd_stop_enter_lowpower(pHddCtx);
+   }
 
    EXIT();
    return 0;
@@ -7425,7 +7429,11 @@ static int __hdd_set_mac_address(struct net_device *dev, void *addr)
    if (pAdapter->device_mode == WLAN_HDD_INFRA_STATION &&
        test_bit(SME_SESSION_OPENED, &pAdapter->event_flags) &&
        memcmp(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN))
-      pAdapter->quark_mac_session_pending = true;
+      {
+         pAdapter->quark_mac_session_pending = true;
+         pAdapter->quark_mac_reset_pending =
+            test_bit(DEVICE_IFACE_OPENED, &pAdapter->event_flags);
+      }
 
    memcpy(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN);
 
