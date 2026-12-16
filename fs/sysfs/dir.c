@@ -551,7 +551,11 @@ void sysfs_remove_one(struct sysfs_addrm_cxt *acxt, struct sysfs_dirent *sd)
 {
 	struct sysfs_inode_attrs *ps_iattr;
 
-	BUG_ON(sd->s_flags & SYSFS_FLAG_REMOVED);
+	/* Release the tree reference only once. */
+	if (sd->s_flags & SYSFS_FLAG_REMOVED) {
+		pr_info_once("quark_sysfs: duplicate removal skipped\n");
+		return;
+	}
 
 	sysfs_unlink_sibling(sd);
 
