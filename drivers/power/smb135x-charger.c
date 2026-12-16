@@ -30,6 +30,7 @@
 #include <linux/reboot.h>
 #include <linux/qpnp/qpnp-adc.h>
 #include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 
 static bool use_wlock = true;
 module_param(use_wlock, bool, 0644);
@@ -439,6 +440,15 @@ struct smb135x_chg {
 	int				prev_batt_health;
 	bool				demo_mode;
 	bool				hb_running;
+
+	struct mutex			charge_lock;
+	bool				charge_requested;
+	unsigned int			charge_limit;
+	bool				charge_limit_holding;
+
+	struct mutex			apsd_lock;
+	bool				usb_normal_charge;
+	bool				charge_controls_registered;
 };
 
 static struct smb135x_chg *the_chip;
@@ -807,12 +817,14 @@ static int smb135x_force_apsd(struct smb135x_chg *chip)
 		goto force_apsd_err;
 	}
 
-	rc = smb135x_masked_write_fac(chip, CFG_C_REG,
-				      USBIN_VOLT_MODE_MASK,
-				      USBIN_VOLT_MODE_9V);
-	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't set cfg C rc = %d\n", rc);
-		goto force_apsd_err;
+	if (!chip->usb_normal_charge) {
+		rc = smb135x_masked_write_fac(chip, CFG_C_REG,
+					    USBIN_VOLT_MODE_MASK,
+					    USBIN_VOLT_MODE_9V);
+		if (rc < 0) {
+			dev_err(chip->dev, "Couldn't set cfg C rc = %d\n", rc);
+			goto force_apsd_err;
+		}
 	}
 
 	rc = smb135x_masked_write_fac(chip, CFG_11_REG,
@@ -838,6 +850,10 @@ static int smb135x_force_apsd(struct smb135x_chg *chip)
 		dev_err(chip->dev, "Couldn't set cfg C rc = %d\n", rc);
 		goto force_apsd_err;
 	}
+
+	/* Leave the input at 5 V when normal charging was selected. */
+	if (chip->usb_normal_charge)
+		return 0;
 
 	/* RESET to Default 5V to 9V */
 	rc = smb135x_masked_write_fac(chip, CFG_C_REG,
@@ -874,10 +890,15 @@ static int smb135x_get_prop_batt_status(struct smb135x_chg *chip,
 	u8 reg = 0;
 	u8 chg_type;
 
-	if ((is_usb_plugged_in(chip) || is_dc_plugged_in(chip)) &&
-	    (chip->chg_done_batt_full || chip->float_charge_start_time)) {
-		*batt_stat = POWER_SUPPLY_STATUS_FULL;
-		return 0;
+	if (is_usb_plugged_in(chip) || is_dc_plugged_in(chip)) {
+		if (ACCESS_ONCE(chip->charge_limit_holding)) {
+			*batt_stat = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			return 0;
+		}
+		if (chip->chg_done_batt_full || chip->float_charge_start_time) {
+			*batt_stat = POWER_SUPPLY_STATUS_FULL;
+			return 0;
+		}
 	}
 
 	rc = smb135x_read(chip, STATUS_4_REG, &reg);
@@ -1357,7 +1378,8 @@ static int smb135x_path_suspend(struct smb135x_chg *chip, enum path_type path,
 	mutex_unlock(&chip->path_suspend_lock);
 	return rc;
 }
-static int smb135x_temp_charging(struct smb135x_chg *chip, int enable)
+/* Caller holds charge_lock. */
+static int smb135x_set_charge_bit(struct smb135x_chg *chip, bool enable)
 {
 	int rc = 0;
 
@@ -1376,6 +1398,66 @@ static int smb135x_temp_charging(struct smb135x_chg *chip, int enable)
 	}
 	chip->chg_enabled = enable;
 
+	return 0;
+}
+
+static int smb135x_temp_charging(struct smb135x_chg *chip, int enable)
+{
+	int rc;
+
+	mutex_lock(&chip->charge_lock);
+	rc = smb135x_set_charge_bit(chip, enable && !chip->charge_limit_holding);
+	if (!rc)
+		chip->charge_requested = enable;
+	mutex_unlock(&chip->charge_lock);
+	return rc;
+}
+
+#define SMB135X_MIN_CHARGE_LIMIT	50
+#define SMB135X_MAX_CHARGE_LIMIT	99
+#define SMB135X_CHARGE_LIMIT_HYSTERESIS	3
+
+/* Caller holds charge_lock. A failed gauge read keeps the previous policy. */
+static int smb135x_apply_charge_limit(struct smb135x_chg *chip,
+				     unsigned int limit)
+{
+	struct power_supply *bms = chip->bms_psy;
+	union power_supply_propval capacity;
+	bool hold = false;
+	int rc;
+
+	if (limit) {
+		if (!bms && chip->bms_psy_name)
+			bms = power_supply_get_by_name(chip->bms_psy_name);
+		if (!bms)
+			return -ENODEV;
+
+		rc = bms->get_property(bms, POWER_SUPPLY_PROP_CAPACITY, &capacity);
+		if (rc < 0)
+			return rc;
+		if (capacity.intval < 0 || capacity.intval > 100)
+			return -EIO;
+
+		hold = capacity.intval >= (int)limit;
+		if (limit == chip->charge_limit && chip->charge_limit_holding)
+			hold = capacity.intval >
+			       (int)limit - SMB135X_CHARGE_LIMIT_HYSTERESIS;
+	}
+
+	if (hold != chip->charge_limit_holding) {
+		bool enable = chip->charge_requested && !hold &&
+			      !(ACCESS_ONCE(chip->usb_suspended) & USER) &&
+			      !(ACCESS_ONCE(chip->dc_suspended) & USER) &&
+			      !chip->batt_hot && !chip->batt_cold &&
+			      !chip->ext_high_temp && !chip->chg_done_batt_full;
+
+		rc = smb135x_set_charge_bit(chip, enable);
+		if (rc < 0)
+			return rc;
+		chip->charge_limit_holding = hold;
+	}
+
+	chip->charge_limit = limit;
 	return 0;
 }
 
@@ -1702,15 +1784,13 @@ static int __smb135x_charging(struct smb135x_chg *chip, int enable)
 	if (chip->invalid_battery)
 		enable = false;
 
-	rc = smb135x_masked_write(chip, CMD_CHG_REG,
-			CMD_CHG_EN, enable ? CMD_CHG_EN : 0);
-	if (rc < 0) {
-		dev_err(chip->dev,
-			"Couldn't set CHG_ENABLE_BIT enable = %d rc = %d\n",
-			enable, rc);
+	mutex_lock(&chip->charge_lock);
+	rc = smb135x_set_charge_bit(chip, enable && !chip->charge_limit_holding);
+	if (!rc)
+		chip->charge_requested = enable;
+	mutex_unlock(&chip->charge_lock);
+	if (rc < 0)
 		return rc;
-	}
-	chip->chg_enabled = enable;
 
 	/* set the suspended status */
 	rc = smb135x_path_suspend(chip, DC, USER, !enable);
@@ -2695,7 +2775,9 @@ static void usb_insertion_work(struct work_struct *work)
 				usb_insertion_work.work);
 	int rc;
 
+	mutex_lock(&chip->apsd_lock);
 	rc = smb135x_force_apsd(chip);
+	mutex_unlock(&chip->apsd_lock);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't rerun apsd rc = %d\n", rc);
 
@@ -2854,6 +2936,14 @@ static void heartbeat_work(struct work_struct *work)
 		chip->temp_check = 0;
 		chip->bms_check = 0;
 	}
+
+	mutex_lock(&chip->charge_lock);
+	if (chip->charge_limit) {
+		rc = smb135x_apply_charge_limit(chip, chip->charge_limit);
+		if (rc < 0)
+			dev_warn(chip->dev, "Could not update charge limit: %d\n", rc);
+	}
+	mutex_unlock(&chip->charge_lock);
 
 	power_supply_changed(&chip->batt_psy);
 
@@ -5122,6 +5212,85 @@ static DEVICE_ATTR(force_chg_usb_otg_ctl, 0664,
 		   force_chg_usb_otg_ctl_show,
 		   force_chg_usb_otg_ctl_store);
 
+static ssize_t charge_limit_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct smb135x_chg *chip = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", ACCESS_ONCE(chip->charge_limit));
+}
+
+static ssize_t charge_limit_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct smb135x_chg *chip = dev_get_drvdata(dev);
+	unsigned int limit;
+	int rc;
+
+	rc = kstrtouint(buf, 10, &limit);
+	if (rc < 0)
+		return rc;
+	if (limit && (limit < SMB135X_MIN_CHARGE_LIMIT ||
+		      limit > SMB135X_MAX_CHARGE_LIMIT))
+		return -EINVAL;
+
+	mutex_lock(&chip->charge_lock);
+	rc = smb135x_apply_charge_limit(chip, limit);
+	mutex_unlock(&chip->charge_lock);
+	if (rc < 0)
+		return rc;
+
+	power_supply_changed(&chip->batt_psy);
+	return count;
+}
+static DEVICE_ATTR(charge_limit, 0644, charge_limit_show, charge_limit_store);
+
+static ssize_t usb_charge_mode_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct smb135x_chg *chip = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			 ACCESS_ONCE(chip->usb_normal_charge) ? "normal" : "fast");
+}
+
+static ssize_t usb_charge_mode_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct smb135x_chg *chip = dev_get_drvdata(dev);
+	bool normal = sysfs_streq(buf, "normal");
+	int rc;
+
+	if (!normal && !sysfs_streq(buf, "fast"))
+		return -EINVAL;
+
+	mutex_lock(&chip->apsd_lock);
+	/* Select the allowed input range for the next negotiation. */
+	rc = smb135x_masked_write(chip, CFG_C_REG, USBIN_VOLT_MODE_MASK,
+				  normal ? USBIN_VOLT_MODE_5V :
+				  USBIN_VOLT_MODE_5V_TO_9V);
+	if (!rc)
+		chip->usb_normal_charge = normal;
+	mutex_unlock(&chip->apsd_lock);
+	if (rc < 0)
+		return rc;
+	return count;
+}
+static DEVICE_ATTR(usb_charge_mode, 0644, usb_charge_mode_show,
+		   usb_charge_mode_store);
+
+static struct attribute *smb135x_charge_control_attrs[] = {
+	&dev_attr_charge_limit.attr,
+	&dev_attr_usb_charge_mode.attr,
+	NULL,
+};
+
+static const struct attribute_group smb135x_charge_control_group = {
+	.attrs = smb135x_charge_control_attrs,
+};
+
 static bool smb135x_charger_mmi_factory(void)
 {
 	struct device_node *np = of_find_node_by_path("/chosen");
@@ -5142,6 +5311,16 @@ static int smb135x_charger_reboot(struct notifier_block *nb,
 	int rc = 0;
 
 	dev_dbg(chip->dev, "SMB Reboot\n");
+
+	mutex_lock(&chip->apsd_lock);
+	if (chip->usb_normal_charge) {
+		rc = smb135x_masked_write(chip, CFG_C_REG, USBIN_VOLT_MODE_MASK,
+					  USBIN_VOLT_MODE_5V_TO_9V);
+		if (rc < 0)
+			dev_warn(chip->dev, "Could not restore USB charging mode: %d\n",
+				 rc);
+	}
+	mutex_unlock(&chip->apsd_lock);
 
 	rc = smb135x_masked_write(chip, CMD_CHG_REG, OTG_EN, 0);
 	if (rc < 0)
@@ -5215,6 +5394,8 @@ static int smb135x_charger_probe(struct i2c_client *client,
 	mutex_init(&chip->path_suspend_lock);
 	mutex_init(&chip->current_change_lock);
 	mutex_init(&chip->read_write_lock);
+	mutex_init(&chip->charge_lock);
+	mutex_init(&chip->apsd_lock);
 	/* probe the device to check if its actually connected */
 	rc = smb135x_read(chip, CMD_INPUT_LIMIT, &reg);
 	if (rc) {
@@ -5527,6 +5708,17 @@ static int smb135x_charger_probe(struct i2c_client *client,
 	if (rc < 0)
 		pr_err("failed to set up voltage notifications: %d\n", rc);
 
+	if (of_machine_is_compatible("qcom,apq8084-quark") &&
+	    !chip->factory_mode) {
+		rc = sysfs_create_group(&chip->dev->kobj,
+					&smb135x_charge_control_group);
+		if (rc)
+			dev_warn(chip->dev, "Could not expose charge controls: %d\n",
+				 rc);
+		else
+			chip->charge_controls_registered = true;
+	}
+
 	schedule_delayed_work(&chip->heartbeat_work,
 			      msecs_to_jiffies(0));
 
@@ -5552,6 +5744,9 @@ static int smb135x_charger_remove(struct i2c_client *client)
 {
 	int rc;
 	struct smb135x_chg *chip = i2c_get_clientdata(client);
+
+	if (chip->charge_controls_registered)
+		sysfs_remove_group(&chip->dev->kobj, &smb135x_charge_control_group);
 
 	if (chip->therm_bias_vreg) {
 		rc = regulator_disable(chip->therm_bias_vreg);
