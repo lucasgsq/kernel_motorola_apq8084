@@ -895,6 +895,10 @@ int msm_isp_send_event(struct vfe_device *vfe_dev,
 	isp_event.type = event_type;
 	memcpy(&isp_event.u.data[0], event_data,
 		sizeof(struct msm_isp_event_data));
+	if (event_type >= ISP_EVENT_BUF_DIVERT &&
+	    event_type < ISP_EVENT_BUF_DIVERT + MAX_NUM_STREAM)
+		pr_info_ratelimited("quark_vfe_event publish type=%#x frame=%u\n",
+			event_type, event_data->frame_id);
 	v4l2_event_queue(vfe_dev->subdev.sd.devnode, &isp_event);
 	return 0;
 }

@@ -213,6 +213,7 @@ int msm_create_stream(unsigned int session_id,
 		return -ENOMEM;
 
 	stream->stream_id = stream_id;
+	pr_info("quark_vb2 create session=%u stream=%#x\n", session_id, stream_id);
 	stream->vb2_q = q;
 	spin_lock_init(&stream->stream_lock);
 	msm_enqueue(&session->stream_q, &stream->list);

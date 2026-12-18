@@ -95,6 +95,8 @@ static void msm_vb2_buf_queue(struct vb2_buffer *vb)
 
 	spin_lock_irqsave(&stream->stream_lock, flags);
 	list_add_tail(&msm_vb2->list, &stream->queued_list);
+	pr_info_ratelimited("quark_vb2 queue session=%u stream=%#x index=%u state=%d\n",
+		session->session_id, stream->stream_id, vb->v4l2_buf.index, vb->state);
 	spin_unlock_irqrestore(&stream->stream_lock, flags);
 	read_unlock_irqrestore(&session->stream_rwlock, rl_flags);
 }
@@ -242,6 +244,7 @@ static struct vb2_queue *msm_vb2_get_queue(int session_id,
 static struct vb2_buffer *msm_vb2_get_buf(int session_id,
 	unsigned int stream_id)
 {
+	unsigned int queued = 0, active = 0, leased = 0;
 	struct msm_stream *stream;
 	struct msm_session *session;
 	struct vb2_buffer *vb2_buf = NULL;
@@ -249,13 +252,18 @@ static struct vb2_buffer *msm_vb2_get_buf(int session_id,
 	unsigned long flags, rl_flags;
 
 	session = msm_get_session(session_id);
-	if (IS_ERR_OR_NULL(session))
+	if (IS_ERR_OR_NULL(session)) {
+		pr_info_ratelimited("quark_vb2 miss session=%d stream=%#x reason=no-session\n",
+			session_id, stream_id);
 		return NULL;
+	}
 
 	read_lock_irqsave(&session->stream_rwlock, rl_flags);
 
 	stream = msm_get_stream(session, stream_id);
 	if (IS_ERR_OR_NULL(stream)) {
+		pr_info_ratelimited("quark_vb2 miss session=%d stream=%#x reason=no-stream\n",
+			session_id, stream_id);
 		read_unlock_irqrestore(&session->stream_rwlock, rl_flags);
 		return NULL;
 	}
@@ -281,8 +289,38 @@ static struct vb2_buffer *msm_vb2_get_buf(int session_id,
 	msm_vb2 = NULL;
 	vb2_buf = NULL;
 end:
+	if (!vb2_buf && (stream_id == 2 || stream_id == 3)) {
+		unsigned int listed = 0, active = 0, held = 0;
+
+		list_for_each_entry(msm_vb2, &stream->queued_list, list) {
+			listed++;
+			if (msm_vb2->vb2_buf.state == VB2_BUF_STATE_ACTIVE) {
+				active++;
+				if (msm_vb2->in_freeq)
+					held++;
+			}
+		}
+		pr_info_ratelimited("quark_vb2 miss session=%d stream=%#x has_queue=%d listed=%u active=%u held=%u\n",
+			session_id, stream_id, stream->vb2_q != NULL,
+			listed, active, held);
+	}
+	if (!vb2_buf) {
+		struct msm_vb2_buffer *entry;
+
+		list_for_each_entry(entry, &stream->queued_list, list) {
+			queued++;
+			if (entry->vb2_buf.state == VB2_BUF_STATE_ACTIVE) {
+				active++;
+				if (entry->in_freeq)
+					leased++;
+			}
+		}
+	}
 	spin_unlock_irqrestore(&stream->stream_lock, flags);
 	read_unlock_irqrestore(&session->stream_rwlock, rl_flags);
+	if (!vb2_buf)
+		pr_warn_ratelimited("quark_vb2_queue_empty session=%d stream=%d queued=%u active=%u leased=%u\n",
+			session_id, stream_id, queued, active, leased);
 	return vb2_buf;
 }
 

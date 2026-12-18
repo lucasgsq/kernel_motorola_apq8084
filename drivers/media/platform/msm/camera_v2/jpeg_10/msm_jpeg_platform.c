@@ -13,6 +13,7 @@
 
 
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <linux/pm_qos.h>
 #include <linux/clk.h>
 #include <linux/io.h>
@@ -81,6 +82,8 @@ uint32_t msm_jpeg_platform_v2p(struct msm_jpeg_device *pgmn_dev, int fd,
 		goto error1;
 	}
 
+	pr_info_ratelimited("quark_jpeg_iova domain=%d fd=%d len=%u iova=%#x mapped=%lu\n",
+		domain_num, fd, len, (uint32_t)paddr, size);
 	return paddr;
 error1:
 	ion_free(pgmn_dev->jpeg_client, *ionhandle);
@@ -386,4 +389,3 @@ int msm_jpeg_platform_release(struct resource *mem, void *base, int irq,
 	JPEG_DBG("%s:%d] success\n", __func__, __LINE__);
 	return result;
 }
-

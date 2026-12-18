@@ -192,6 +192,10 @@ irqreturn_t msm_jpeg_core_irq(int irq_num, void *context)
 	JPEG_DBG("%s:%d] irq_num = %d\n", __func__, __LINE__, irq_num);
 
 	jpeg_irq_status = msm_jpeg_hw_irq_get_status(pgmn_dev->base);
+	pr_info_ratelimited("quark_jpeg_irq_audit irq=%d state=%d mode=%u decode=%u status=%#x bytes=%ld\n",
+		irq_num, pgmn_dev->state, (unsigned int)pgmn_dev->op_mode,
+		(unsigned int)pgmn_dev->decode_flag, (unsigned int)jpeg_irq_status,
+		msm_jpeg_hw_encode_output_size(pgmn_dev->base));
 
 	JPEG_DBG("%s:%d] jpeg_irq_status = %0x\n", __func__, __LINE__,
 		jpeg_irq_status);

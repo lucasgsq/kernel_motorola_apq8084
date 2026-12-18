@@ -11,6 +11,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <linux/delay.h>
 #include "msm_jpeg_hw.h"
 #include "msm_jpeg_common.h"
@@ -292,6 +293,22 @@ void msm_jpeg_hw_write(struct msm_jpeg_hw_cmd *hw_cmd_p,
 
 	new_data = hw_cmd_p->data & hw_cmd_p->mask;
 	new_data |= old_data;
+	switch (hw_cmd_p->offset) {
+	case JPEG_PLN0_RD_PNTR_ADDR:
+	case JPEG_PLN1_RD_PNTR_ADDR:
+	case JPEG_PLN2_RD_PNTR_ADDR:
+		pr_info_ratelimited("quark_jpeg_rd_pointer reg=%#x value=%#x\n",
+			(unsigned int)hw_cmd_p->offset, new_data);
+		break;
+	case JPEG_PLN0_WR_PNTR_ADDR:
+	case JPEG_PLN1_WR_PNTR_ADDR:
+	case JPEG_PLN2_WR_PNTR_ADDR:
+		pr_info_ratelimited("quark_jpeg_wr_pointer reg=%#x value=%#x\n",
+			(unsigned int)hw_cmd_p->offset, new_data);
+		break;
+	default:
+		break;
+	}
 	writel_relaxed(new_data, paddr);
 }
 
@@ -413,4 +430,3 @@ void msm_jpeg_io_dump(void *base, int size)
 	if (line_str[0] != '\0')
 		JPEG_DBG_HIGH("%s\n", line_str);
 }
-

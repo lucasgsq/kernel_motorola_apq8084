@@ -9,10 +9,12 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#include <linux/moduleparam.h>
 #include <linux/io.h>
 #include <media/v4l2-subdev.h>
 #include "msm_isp_util.h"
 #include "msm_isp_axi_util.h"
+#include "msm_camera_io_util.h"
 
 #define SRC_TO_INTF(src) \
 	((src < RDI_INTF_0) ? VFE_PIX_0 : \
@@ -46,6 +48,9 @@ int msm_isp_axi_create_stream(
 	spin_lock_init(&axi_data->stream_info[i].lock);
 	axi_data->stream_info[i].session_id = stream_cfg_cmd->session_id;
 	axi_data->stream_info[i].stream_id = stream_cfg_cmd->stream_id;
+	pr_info("quark_isp_frame request session=%u stream=%#x skip=%u\n",
+		stream_cfg_cmd->session_id, stream_cfg_cmd->stream_id,
+		(unsigned int)stream_cfg_cmd->frame_skip_pattern);
 	axi_data->stream_info[i].buf_divert = stream_cfg_cmd->buf_divert;
 	axi_data->stream_info[i].state = INACTIVE;
 	axi_data->stream_info[i].stream_handle =
@@ -704,6 +709,12 @@ static void msm_isp_axi_stream_enable_cfg(
 	struct msm_vfe_axi_shared_data *axi_data = &vfe_dev->axi_data;
 	if (stream_info->state == INACTIVE)
 		return;
+	pr_info("quark_isp_wm_transition sof=%u session=%u stream=%#x state=%u enable=%u caller=%pS\n",
+		axi_data->src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+		stream_info->session_id, stream_info->stream_id,
+		(unsigned int)stream_info->state,
+		(unsigned int)(stream_info->state == START_PENDING ||
+		stream_info->state == RESUME_PENDING), __builtin_return_address(0));
 	for (i = 0; i < stream_info->num_planes; i++) {
 		if (stream_info->state == START_PENDING ||
 			stream_info->state == RESUME_PENDING)
@@ -867,6 +878,14 @@ static int msm_isp_cfg_ping_pong_address(struct vfe_device *vfe_dev,
 	rc = vfe_dev->buf_mgr->ops->get_buf(vfe_dev->buf_mgr,
 			vfe_dev->pdev->id, bufq_handle, &buf);
 
+	pr_info_ratelimited("quark_isp_queue dequeue vfe=%d stream=%d handle=%#x rc=%d\n",
+		vfe_dev->pdev->id, (int)stream_idx, bufq_handle, rc);
+	if (rc != 0)
+		pr_info("quark_isp_refill sof=%u session=%u stream=%#x queue=%#x scratch=%#x requests=%u rc=%d buf=%d\n",
+			vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+			stream_info->session_id, stream_info->stream_id, bufq_handle,
+			stream_info->bufq_scratch_handle,
+			(unsigned int)stream_info->request_frm_num, rc, buf != NULL);
 	if (rc < 0) {
 		vfe_dev->error_info.stream_framedrop_count[stream_idx]++;
 		return rc;
@@ -928,6 +947,9 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 			rc = vfe_dev->buf_mgr->ops->buf_divert(vfe_dev->buf_mgr,
 				buf->bufq_handle, buf->buf_idx,
 				time_stamp, frame_id);
+			pr_info_ratelimited("quark_isp_handoff divert session=%u stream=%#x frame=%u index=%u rc=%d\n",
+				stream_info->session_id, stream_info->stream_id, frame_id,
+				(unsigned int)buf->buf_idx, rc);
 			/* Buf divert return value represent whether the buf
 			 * can be diverted. A positive return value means
 			 * other ISP hardware is still processing the frame.
@@ -961,6 +983,9 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 				stream_info->stream_id;
 			buf_event.u.buf_done.output_format =
 				stream_info->runtime_output_format;
+			pr_info_ratelimited("quark_isp_handoff done session=%u stream=%#x frame=%u index=%u divert=%u src_rc=%d\n",
+				stream_info->session_id, stream_info->stream_id, frame_id,
+				(unsigned int)buf->buf_idx, (unsigned int)stream_info->buf_divert, rc);
 			msm_isp_send_event(vfe_dev,
 				ISP_EVENT_BUF_DONE, &buf_event);
 			vfe_dev->buf_mgr->ops->buf_done(vfe_dev->buf_mgr,
@@ -1121,16 +1146,24 @@ static int msm_isp_update_stream_bandwidth(struct vfe_device *vfe_dev)
 	return rc;
 }
 
-static int msm_isp_axi_wait_for_cfg_done(struct vfe_device *vfe_dev,
+static bool quark_hal3_vfe_ack_order;
+module_param_named(quark_hal3_vfe_ack_order, quark_hal3_vfe_ack_order, bool, 0644);
+
+static void msm_isp_axi_arm_cfg_done(struct vfe_device *vfe_dev,
 	enum msm_isp_camif_update_state camif_update)
 {
-	int rc;
 	unsigned long flags;
 	spin_lock_irqsave(&vfe_dev->shared_data_lock, flags);
 	init_completion(&vfe_dev->stream_config_complete);
 	vfe_dev->axi_data.pipeline_update = camif_update;
 	vfe_dev->axi_data.stream_update = 2;
 	spin_unlock_irqrestore(&vfe_dev->shared_data_lock, flags);
+}
+
+static int msm_isp_axi_wait_for_cfg_done(struct vfe_device *vfe_dev)
+{
+	int rc;
+
 	rc = wait_for_completion_timeout(
 		&vfe_dev->stream_config_complete,
 		msecs_to_jiffies(VFE_MAX_CFG_TIMEOUT));
@@ -1205,6 +1238,7 @@ static int msm_isp_start_axi_stream(struct vfe_device *vfe_dev,
 {
 	int i, rc = 0;
 	uint8_t src_state, wait_for_complete = 0;
+	const bool ack_order = ACCESS_ONCE(quark_hal3_vfe_ack_order);
 	uint32_t wm_reload_mask = 0x0;
 	struct msm_vfe_axi_stream *stream_info;
 	struct msm_vfe_axi_shared_data *axi_data = &vfe_dev->axi_data;
@@ -1248,6 +1282,9 @@ static int msm_isp_start_axi_stream(struct vfe_device *vfe_dev,
 	}
 	msm_isp_update_stream_bandwidth(vfe_dev);
 	vfe_dev->hw_info->vfe_ops.axi_ops.reload_wm(vfe_dev, wm_reload_mask);
+	/* Arm completion before issuing the register update that can signal it. */
+	if (ack_order && wait_for_complete)
+		msm_isp_axi_arm_cfg_done(vfe_dev, camif_update);
 	vfe_dev->hw_info->vfe_ops.core_ops.reg_update(vfe_dev);
 
 	msm_isp_update_camif_output_count(vfe_dev, stream_cfg_cmd);
@@ -1256,8 +1293,11 @@ static int msm_isp_start_axi_stream(struct vfe_device *vfe_dev,
 		vfe_dev->hw_info->vfe_ops.core_ops.
 			update_camif_state(vfe_dev, camif_update);
 	}
-	if (wait_for_complete)
-		rc = msm_isp_axi_wait_for_cfg_done(vfe_dev, camif_update);
+	if (wait_for_complete) {
+		if (!ack_order)
+			msm_isp_axi_arm_cfg_done(vfe_dev, camif_update);
+		rc = msm_isp_axi_wait_for_cfg_done(vfe_dev);
+	}
 
 	return rc;
 }
@@ -1315,7 +1355,10 @@ static int msm_isp_stop_axi_stream(struct vfe_device *vfe_dev,
 		}
 	}
 	if (wait_for_complete) {
-		rc = msm_isp_axi_wait_for_cfg_done(vfe_dev, camif_update);
+		msm_isp_axi_arm_cfg_done(vfe_dev, camif_update);
+		if (ACCESS_ONCE(quark_hal3_vfe_ack_order))
+			vfe_dev->hw_info->vfe_ops.core_ops.reg_update(vfe_dev);
+		rc = msm_isp_axi_wait_for_cfg_done(vfe_dev);
 		if (rc < 0) {
 			pr_err("%s: wait for config done failed\n", __func__);
 			return rc;
@@ -1440,11 +1483,22 @@ int msm_isp_update_axi_stream(struct vfe_device *vfe_dev, void *arg)
 			else
 				stream_info->framedrop_pattern = 0x1;
 			stream_info->framedrop_period = framedrop_period - 1;
+			pr_info("quark_isp_drop_update sof=%u session=%u stream=%#x skip=%u pattern=%#x period=%u requests=%u\n",
+				vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+				stream_info->session_id, stream_info->stream_id,
+				(unsigned int)update_info->skip_pattern,
+				stream_info->framedrop_pattern, stream_info->framedrop_period,
+				(unsigned int)stream_info->request_frm_num);
 			vfe_dev->hw_info->vfe_ops.axi_ops.
 				cfg_framedrop(vfe_dev, stream_info);
 			break;
 		}
 		case UPDATE_STREAM_AXI_CONFIG: {
+			pr_info("quark_isp_axi_reconfigure sof=%u session=%u stream=%#x state=%u old_format=%#x new_format=%#x planes=%u\n",
+				vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+				stream_info->session_id, stream_info->stream_id,
+				(unsigned int)stream_info->state, stream_info->output_format,
+				update_info->output_format, (unsigned int)stream_info->num_planes);
 			for (j = 0; j < stream_info->num_planes; j++) {
 				stream_info->plane_cfg[j] =
 					update_info->plane_cfg[j];
@@ -1467,8 +1521,16 @@ int msm_isp_update_axi_stream(struct vfe_device *vfe_dev, void *arg)
 			break;
 		}
 		case UPDATE_STREAM_REQUEST_FRAMES: {
+			pr_info_ratelimited("quark_isp_frame update session=%u stream=%#x count=%u\n",
+				stream_info->session_id, stream_info->stream_id,
+				(unsigned int)update_info->request_frm_num);
 			stream_info->request_frm_num +=
 				update_info->request_frm_num;
+			pr_info("quark_isp_request_update sof=%u session=%u stream=%#x add=%u total=%u\n",
+				vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+				stream_info->session_id, stream_info->stream_id,
+				(unsigned int)update_info->request_frm_num,
+				(unsigned int)stream_info->request_frm_num);
 			break;
 		}
 		default:
@@ -1495,6 +1557,23 @@ void msm_isp_process_axi_irq(struct vfe_device *vfe_dev,
 		get_comp_mask(irq_status0, irq_status1);
 	wm_mask = vfe_dev->hw_info->vfe_ops.axi_ops.
 		get_wm_mask(irq_status0, irq_status1);
+	/* Temporary HAL3 diagnostics: bound tracing to the first 40 SOFs. */
+	if (axi_data->src_info[VFE_PIX_0].frame_id <= 40)
+		pr_info_ratelimited("quark_isp_irq_state vfe=%d sof=%u irq0=%#x irq1=%#x comp=%#x wm=%#x\n",
+			vfe_dev->pdev->id, axi_data->src_info[VFE_PIX_0].frame_id,
+			irq_status0, irq_status1, comp_mask, wm_mask);
+	/* Quark VFE40/VFE44: read-only WM state at SOF, first 40 frames. */
+	if ((irq_status0 & 1) && axi_data->src_info[VFE_PIX_0].frame_id <= 40) {
+		for (i = 0; i < 4; i++) {
+			uint32_t wm_base = 0x6C + 0x24 * i;
+			pr_info("quark_isp_wm_state vfe=%d sof=%u wm=%d cfg=%#x drop_cfg=%#x pattern=%#x irq_mask=%#x\n",
+				vfe_dev->pdev->id, axi_data->src_info[VFE_PIX_0].frame_id, i,
+				msm_camera_io_r(vfe_dev->vfe_base + wm_base),
+				msm_camera_io_r(vfe_dev->vfe_base + wm_base + 0xC),
+				msm_camera_io_r(vfe_dev->vfe_base + wm_base + 0x1C),
+				msm_camera_io_r(vfe_dev->vfe_base + 0x28));
+		}
+	}
 	if (!(comp_mask || wm_mask))
 		return;
 
@@ -1535,6 +1614,10 @@ void msm_isp_process_axi_irq(struct vfe_device *vfe_dev,
 							vfe_dev, stream_info,
 							pingpong_status);
 				}
+				if (!done_buf || rc)
+					pr_info("quark_isp_irq_skip comp=1 sof=%u session=%u stream=%#x done=%d rc=%d\n",
+						vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+						stream_info->session_id, stream_info->stream_id, done_buf != NULL, rc);
 				if (done_buf && !rc)
 					msm_isp_process_done_buf(vfe_dev,
 					stream_info, done_buf, ts);
@@ -1568,6 +1651,10 @@ void msm_isp_process_axi_irq(struct vfe_device *vfe_dev,
 				rc = msm_isp_cfg_ping_pong_address(vfe_dev,
 					stream_info, pingpong_status);
 			}
+			if (!done_buf || rc)
+				pr_info("quark_isp_irq_skip comp=0 sof=%u session=%u stream=%#x done=%d rc=%d\n",
+					vfe_dev->axi_data.src_info[SRC_TO_INTF(stream_info->stream_src)].frame_id,
+					stream_info->session_id, stream_info->stream_id, done_buf != NULL, rc);
 			if (done_buf && !rc)
 				msm_isp_process_done_buf(vfe_dev,
 				stream_info, done_buf, ts);

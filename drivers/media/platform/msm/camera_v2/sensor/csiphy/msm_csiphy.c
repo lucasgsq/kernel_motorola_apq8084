@@ -620,6 +620,9 @@ static int32_t msm_csiphy_cmd(struct csiphy_device *csiphy_dev, void *arg)
 		pr_err("%s: csiphy_dev NULL\n", __func__);
 		return -EINVAL;
 	}
+	pr_info("quark_csiphy_state_v130 begin phy=%d cfg=%u state=%d refs=%d\n",
+		csiphy_dev->pdev->id, cdata->cfgtype, csiphy_dev->csiphy_state,
+		csiphy_dev->ref_count);
 	switch (cdata->cfgtype) {
 	case CSIPHY_INIT:
 		rc = msm_csiphy_init(csiphy_dev);
@@ -649,6 +652,9 @@ static int32_t msm_csiphy_cmd(struct csiphy_device *csiphy_dev, void *arg)
 		rc = -ENOIOCTLCMD;
 		break;
 	}
+	pr_info("quark_csiphy_state_v130 end phy=%d cfg=%u rc=%d state=%d refs=%d\n",
+		csiphy_dev->pdev->id, cdata->cfgtype, rc, csiphy_dev->csiphy_state,
+		csiphy_dev->ref_count);
 	return rc;
 }
 
@@ -680,17 +686,34 @@ static long msm_csiphy_subdev_ioctl(struct v4l2_subdev *sd,
 		rc = msm_csiphy_cmd(csiphy_dev, arg);
 		break;
 	case VIDIOC_MSM_CSIPHY_RELEASE:
-	case MSM_SD_SHUTDOWN:
 	{
 		struct msm_camera_csi_lane_params csi_lane_params;
-		if (copy_from_user(&csi_lane_params,
-			(void *)arg,
-			sizeof(struct msm_camera_csi_lane_params))) {
-				pr_err("%s: %d failed\n", __func__, __LINE__);
-				rc = -EFAULT;
-				break;
+		if (copy_from_user(&csi_lane_params, (void *)arg,
+				sizeof(struct msm_camera_csi_lane_params))) {
+			pr_err("%s: %d failed\n", __func__, __LINE__);
+			rc = -EFAULT;
+			break;
 		}
 		rc = msm_csiphy_release(csiphy_dev, &csi_lane_params);
+		break;
+	}
+	case MSM_SD_SHUTDOWN:
+	{
+		struct msm_camera_csi_lane_params csi_lane_params = { 0 };
+		uint32_t phy_id = csiphy_dev->pdev->id;
+		if (phy_id >= MAX_CSIPHY) {
+			pr_err("%s: invalid phy id %u during shutdown\n",
+				__func__, phy_id);
+			rc = -EINVAL;
+			break;
+		}
+		csi_lane_params.csi_lane_mask = csiphy_dev->lane_mask[phy_id];
+		pr_info("quark_csiphy_shutdown_v184 begin phy=%u mask=%#x state=%d refs=%d\n",
+			phy_id, csi_lane_params.csi_lane_mask,
+			csiphy_dev->csiphy_state, csiphy_dev->ref_count);
+		rc = msm_csiphy_release(csiphy_dev, &csi_lane_params);
+		pr_info("quark_csiphy_shutdown_v184 end phy=%u rc=%d state=%d refs=%d\n",
+			phy_id, rc, csiphy_dev->csiphy_state, csiphy_dev->ref_count);
 		break;
 	}
 	default:

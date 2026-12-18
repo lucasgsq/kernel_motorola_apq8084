@@ -1362,13 +1362,48 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 	}
 
 	if (new_frame->output_buffer_info[0].native_buff == 0) {
+		unsigned int retries = 0;
+
 		memset(&buff_mgr_info, 0, sizeof(struct msm_buf_mngr_info));
 		buff_mgr_info.session_id = ((new_frame->identity >> 16) &
 			0xFFFF);
 		buff_mgr_info.stream_id = (new_frame->identity & 0xFFFF);
 		rc = msm_cpp_buffer_ops(cpp_dev, VIDIOC_MSM_BUF_MNGR_GET_BUF,
 			&buff_mgr_info);
+		/*
+		 * A still output can reach CPP before QBUF on the camera node.
+		 * Retry only an empty primary queue, before submitting to CPP.
+		 * QBUF uses the camera node queue, not cpp_dev->mutex.
+		 */
+		if (rc == -EINVAL && !new_frame->duplicate_output &&
+				msm_cpp_get_buff_queue_entry(cpp_dev,
+					buff_mgr_info.session_id, buff_mgr_info.stream_id)) {
+			/*
+			 * A freshly configured preview may deliver QBUF after the
+			 * first CPP requests, especially when leaving recording.
+			 * Cover the first QBUF, observed up to 56 ms after CPP.
+			 */
+			unsigned int retry_limit = buff_mgr_info.stream_id == 3 ? 12U : 6U;
+
+			if (buff_mgr_info.stream_id == 2 && new_frame->frame_id > 0 &&
+					new_frame->frame_id <= 6)
+				retry_limit = 32U;
+
+			while (rc == -EINVAL && retries < retry_limit) {
+				++retries;
+				usleep_range(2000, 2400);
+				rc = msm_cpp_buffer_ops(cpp_dev,
+					VIDIOC_MSM_BUF_MNGR_GET_BUF, &buff_mgr_info);
+			}
+		}
+		if (!rc && retries)
+			pr_info_ratelimited("quark_cpp_primary_buffer_recovered frame=%d session=%u stream=%u retries=%u policy=preview-start-v2\n",
+				new_frame->frame_id, buff_mgr_info.session_id,
+				buff_mgr_info.stream_id, retries);
 		if (rc < 0) {
+			pr_warn_ratelimited("quark_cpp_queue_timeout output=primary frame=%d session=%u stream=%u rc=%d\n",
+				new_frame->frame_id, buff_mgr_info.session_id,
+				buff_mgr_info.stream_id, rc);
 			rc = -EAGAIN;
 			pr_debug("error getting buffer rc:%d\n", rc);
 			goto ERROR2;
@@ -1402,6 +1437,9 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 		rc = msm_cpp_buffer_ops(cpp_dev, VIDIOC_MSM_BUF_MNGR_GET_BUF,
 			&dup_buff_mgr_info);
 		if (rc < 0) {
+			pr_warn_ratelimited("quark_cpp_queue_timeout output=duplicate frame=%d session=%u stream=%u rc=%d\n",
+				new_frame->frame_id, dup_buff_mgr_info.session_id,
+				dup_buff_mgr_info.stream_id, rc);
 			rc = -EAGAIN;
 			pr_debug("error getting buffer rc:%d\n", rc);
 			goto ERROR3;
@@ -1611,6 +1649,7 @@ long msm_cpp_subdev_ioctl(struct v4l2_subdev *sd,
 	case VIDIOC_MSM_CPP_CFG:
 		CPP_DBG("VIDIOC_MSM_CPP_CFG\n");
 		rc = msm_cpp_cfg(cpp_dev, ioctl_ptr);
+		pr_info_ratelimited("quark_cpp cfg rc=%d\n", rc);
 		break;
 	case VIDIOC_MSM_CPP_FLUSH_QUEUE:
 		CPP_DBG("VIDIOC_MSM_CPP_FLUSH_QUEUE\n");
@@ -1760,6 +1799,8 @@ long msm_cpp_subdev_ioctl(struct v4l2_subdev *sd,
 		}
 		process_frame = event_qcmd->command;
 		CPP_DBG("fid %d\n", process_frame->frame_id);
+		pr_info_ratelimited("quark_cpp event frame=%d\n",
+			(int)process_frame->frame_id);
 		if (copy_to_user((void __user *)ioctl_ptr->ioctl_ptr,
 				process_frame,
 				sizeof(struct msm_cpp_frame_info_t))) {

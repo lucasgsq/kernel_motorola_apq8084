@@ -370,6 +370,9 @@ static int msm_isp_get_buf(struct msm_isp_buf_mgr *buf_mgr, uint32_t id,
 	}
 
 	if (!(*buf_info)) {
+		pr_info_ratelimited("quark_isp_queue miss handle=%#x session=%u stream_id=%#x src=%u empty=%d rc=%d\n",
+			bufq_handle, bufq->session_id, bufq->stream_id,
+			(unsigned int)BUF_SRC(bufq->stream_id), list_empty(&bufq->head), rc);
 		if (bufq->buf_type == ISP_SHARE_BUF) {
 			temp_buf_info = kzalloc(
 			   sizeof(struct msm_isp_buffer), GFP_ATOMIC);
@@ -421,6 +424,9 @@ static int msm_isp_put_buf(struct msm_isp_buf_mgr *buf_mgr,
 	}
 
 	spin_lock_irqsave(&bufq->bufq_lock, flags);
+	if (buf_info->state == MSM_ISP_BUFFER_STATE_PREPARED)
+		pr_info("quark_isp_queue put_prepared handle=%#x index=%u src=%u\n",
+			bufq_handle, buf_index, (unsigned int)BUF_SRC(bufq->stream_id));
 	switch (buf_info->state) {
 	case MSM_ISP_BUFFER_STATE_PREPARED:
 		if (MSM_ISP_BUFFER_SRC_SCRATCH == BUF_SRC(bufq->stream_id))
@@ -718,6 +724,11 @@ static int msm_isp_request_bufq(struct msm_isp_buf_mgr *buf_mgr,
 		bufq->bufs[i].buf_idx = i;
 	}
 
+	pr_info("quark_isp_queue create handle=%#x session=%u stream_id=%#x src=%u type=%u count=%u\n",
+		bufq->bufq_handle, bufq->session_id, bufq->stream_id,
+		(unsigned int)BUF_SRC(bufq->stream_id),
+		(unsigned int)bufq->buf_type, (unsigned int)bufq->num_bufs);
+
 	return 0;
 }
 
@@ -926,7 +937,11 @@ int msm_isp_proc_buf_cmd(struct msm_isp_buf_mgr *buf_mgr,
 	}
 	case VIDIOC_MSM_ISP_ENQUEUE_BUF: {
 		struct msm_isp_qbuf_info *qbuf_info = arg;
-		buf_mgr->ops->enqueue_buf(buf_mgr, qbuf_info);
+		int enqueue_rc;
+
+		enqueue_rc = buf_mgr->ops->enqueue_buf(buf_mgr, qbuf_info);
+		pr_info_ratelimited("quark_isp_queue enqueue handle=%#x index=%d rc=%d\n",
+			qbuf_info->handle, (int)qbuf_info->buf_idx, enqueue_rc);
 		break;
 	}
 	case VIDIOC_MSM_ISP_RELEASE_BUF: {

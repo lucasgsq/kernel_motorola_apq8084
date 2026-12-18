@@ -9,6 +9,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#include <linux/moduleparam.h>
 #include <mach/gpiomux.h>
 #include "msm_sensor.h"
 #include "msm_sd.h"
@@ -22,6 +23,56 @@
 
 #undef CDBG
 #define CDBG(fmt, args...) pr_debug(fmt, ##args)
+
+/* Opt-in for the HAL3 IMX220 preview experiment. */
+static bool quark_hal3_imx220_preview_limit = true;
+module_param_named(quark_hal3_imx220_preview_limit,
+	quark_hal3_imx220_preview_limit, bool, 0600);
+
+static void quark_hal3_limit_imx220_preview(
+	struct msm_sensor_ctrl_t *s_ctrl,
+	struct msm_camera_i2c_reg_setting *table)
+{
+	struct msm_camera_i2c_reg_array *r = table->reg_setting;
+	const uint16_t expected[] = { 0x0340, 0x0341, 0x0202, 0x0203 };
+	int index[] = { -1, -1, -1, -1 };
+	unsigned int i, j, frame, exposure;
+
+	if (!quark_hal3_imx220_preview_limit ||
+		strcmp(s_ctrl->sensordata->sensor_name, "imx220") ||
+		table->size != 7 ||
+		table->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
+		table->data_type != MSM_CAMERA_I2C_BYTE_DATA ||
+		r[0].reg_addr != 0x0104 || r[0].reg_data != 1 ||
+		r[6].reg_addr != 0x0104 || r[6].reg_data != 0)
+		return;
+
+	for (i = 1; i < 6; ++i) {
+		for (j = 0; j < ARRAY_SIZE(expected); ++j) {
+			if (r[i].reg_addr != expected[j])
+				continue;
+			if (index[j] >= 0 || r[i].reg_data > 0xff)
+				return;
+			index[j] = i;
+		}
+	}
+	for (j = 0; j < ARRAY_SIZE(expected); ++j)
+		if (index[j] < 0)
+			return;
+
+	frame = r[index[0]].reg_data << 8 | r[index[1]].reg_data;
+	exposure = r[index[2]].reg_data << 8 | r[index[3]].reg_data;
+	if (frame <= 2016 || !exposure || exposure > frame)
+		return;
+
+	pr_info_ratelimited("quark_hal3_imx220_preview_limit frame=%u exposure=%u\n",
+		frame, exposure);
+	exposure = min(exposure, 2012U);
+	r[index[0]].reg_data = 2016 >> 8;
+	r[index[1]].reg_data = 2016 & 0xff;
+	r[index[2]].reg_data = exposure >> 8;
+	r[index[3]].reg_data = exposure & 0xff;
+}
 
 static int32_t msm_camera_get_power_settimgs_from_sensor_lib(
 	struct msm_camera_power_ctrl_t *power_info,
@@ -558,6 +609,10 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 	mutex_lock(s_ctrl->msm_sensor_mutex);
 	CDBG("%s:%d %s cfgtype = %d\n", __func__, __LINE__,
 		s_ctrl->sensordata->sensor_name, cdata->cfgtype);
+	if (cdata->cfgtype == CFG_POWER_UP || cdata->cfgtype == CFG_POWER_DOWN)
+		pr_info("quark_sensor_state_v130 begin sensor=%s cfg=%u state=%d\n",
+			s_ctrl->sensordata->sensor_name, cdata->cfgtype,
+			s_ctrl->sensor_state);
 	switch (cdata->cfgtype) {
 	case CFG_GET_SENSOR_INFO:
 		memcpy(cdata->cfg.sensor_info.sensor_name,
@@ -758,6 +813,7 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		}
 
 		conf_array.reg_setting = reg_setting;
+		quark_hal3_limit_imx220_preview(s_ctrl, &conf_array);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
 			s_ctrl->sensor_i2c_client, &conf_array);
 		kfree(reg_setting);
@@ -1075,6 +1131,10 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		break;
 	}
 
+	if (cdata->cfgtype == CFG_POWER_UP || cdata->cfgtype == CFG_POWER_DOWN)
+		pr_info("quark_sensor_state_v130 end sensor=%s cfg=%u rc=%d state=%d\n",
+			s_ctrl->sensordata->sensor_name, cdata->cfgtype, rc,
+			s_ctrl->sensor_state);
 	mutex_unlock(s_ctrl->msm_sensor_mutex);
 
 	return rc;

@@ -187,11 +187,16 @@ static int camera_v4l2_s_ctrl(struct file *filep, void *fh,
 		ctrl->value, &event);
 
 		rc = msm_post_event(&event, MSM_POST_EVT_TIMEOUT);
-		if (rc < 0)
+		if (rc < 0) {
+			pr_info("quark_cam_parm id=%#x post_rc=%d\n", ctrl->id, rc);
 			return rc;
+		}
 		event_data = (struct msm_v4l2_event_data *)event.u.data;
 		ctrl->value = event_data->ret_value;
 		rc = camera_check_event_status(&event);
+		pr_info("quark_cam_parm session=%u stream=%#x id=%#x ack_status=%#x rc=%d\n",
+			event_data->session_id, event_data->stream_id, ctrl->id,
+			(unsigned int)event_data->status, rc);
 	}
 
 	return rc;
@@ -210,6 +215,8 @@ static int camera_v4l2_reqbufs(struct file *filep, void *fh,
 		return -EIO;
 	mutex_lock(&session->lock);
 	ret = vb2_reqbufs(&sp->vb2_q, req);
+	pr_info("quark_cam_ioctl reqbufs session=%u stream=%#x count=%u memory=%u rc=%d\n",
+		session_id, sp->stream_id, req->count, req->memory, ret);
 	mutex_unlock(&session->lock);
 	return ret;
 }
@@ -233,6 +240,8 @@ static int camera_v4l2_qbuf(struct file *filep, void *fh,
 		return -EIO;
 	mutex_lock(&session->lock);
 	ret = vb2_qbuf(&sp->vb2_q, pb);
+	pr_info("quark_cam_ioctl qbuf session=%u stream=%#x index=%u memory=%u rc=%d\n",
+		session_id, sp->stream_id, pb->index, pb->memory, ret);
 	mutex_unlock(&session->lock);
 	return ret;
 }
@@ -250,6 +259,10 @@ static int camera_v4l2_dqbuf(struct file *filep, void *fh,
 		return -EIO;
 	mutex_lock(&session->lock);
 	ret = vb2_dqbuf(&sp->vb2_q, pb, filep->f_flags & O_NONBLOCK);
+	if (ret != -EAGAIN && (sp->stream_id == 2 || sp->stream_id == 3))
+		pr_info("quark_cam_ioctl dqbuf session=%u stream=%#x index=%u sequence=%u flags=%#x rc=%d\n",
+			session_id, sp->stream_id, ret ? 0 : pb->index,
+			ret ? 0 : pb->sequence, ret ? 0 : pb->flags, ret);
 	mutex_unlock(&session->lock);
 	return ret;
 }
@@ -262,6 +275,9 @@ static int camera_v4l2_streamon(struct file *filep, void *fh,
 	struct camera_v4l2_private *sp = fh_to_private(fh);
 
 	rc = vb2_streamon(&sp->vb2_q, buf_type);
+	pr_info("quark_cam_ioctl streamon session=%u stream=%#x rc=%d\n",
+		((struct msm_video_device *)video_drvdata(filep))->vdev->num,
+		sp->stream_id, rc);
 	camera_pack_event(filep, MSM_CAMERA_SET_PARM,
 		MSM_CAMERA_PRIV_STREAM_ON, -1, &event);
 
