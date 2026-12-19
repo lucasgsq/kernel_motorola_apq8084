@@ -29,6 +29,52 @@ static bool quark_hal3_imx220_preview_limit = true;
 module_param_named(quark_hal3_imx220_preview_limit,
 	quark_hal3_imx220_preview_limit, bool, 0600);
 
+/* Cache geometry only from a successful mode table, never from the
+ * per-frame exposure writes that can request an out-of-range frame length.
+ */
+static void quark_imx220_update_mode_timing(
+	struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_setting *table, int rc)
+{
+	const struct msm_camera_i2c_reg_array *r = table->reg_setting;
+	const u16 registers[] = { 0x034e, 0x034f, 0x0340, 0x0341 };
+	unsigned int present = 0, values[4] = { 0 };
+	unsigned int i, j, height, frame;
+	bool reset = false;
+
+	if (strcmp(s_ctrl->sensordata->sensor_name, "imx220") ||
+		table->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
+		table->data_type != MSM_CAMERA_I2C_BYTE_DATA)
+		return;
+
+	for (i = 0; i < table->size; ++i) {
+		if (r[i].reg_addr == 0x0103 && r[i].reg_data == 1)
+			reset = true;
+		for (j = 0; j < ARRAY_SIZE(registers); ++j) {
+			if (r[i].reg_addr == registers[j]) {
+				present |= 1U << j;
+				values[j] = r[i].reg_data;
+			}
+		}
+	}
+	if (!reset && !(present & 3U))
+		return;
+
+	s_ctrl->quark_imx220_frame_limit = 0;
+	if (rc < 0 || present != 15U ||
+		(values[0] | values[1] | values[2] | values[3]) > 0xffU)
+		return;
+
+	height = values[0] << 8 | values[1];
+	frame = values[2] << 8 | values[3];
+	if (!height || frame < height + 4U)
+		return;
+
+	s_ctrl->quark_imx220_frame_limit = max(frame, 2016U);
+	pr_info("quark_imx220_mode_timing height=%u nominal=%u limit=%u\n",
+		height, frame, (unsigned int)s_ctrl->quark_imx220_frame_limit);
+}
+
 static void quark_hal3_limit_imx220_preview(
 	struct msm_sensor_ctrl_t *s_ctrl,
 	struct msm_camera_i2c_reg_setting *table)
@@ -37,8 +83,9 @@ static void quark_hal3_limit_imx220_preview(
 	const uint16_t expected[] = { 0x0340, 0x0341, 0x0202, 0x0203 };
 	int index[] = { -1, -1, -1, -1 };
 	unsigned int i, j, frame, exposure;
+	unsigned int limit = s_ctrl->quark_imx220_frame_limit;
 
-	if (!quark_hal3_imx220_preview_limit ||
+	if (!quark_hal3_imx220_preview_limit || !limit ||
 		strcmp(s_ctrl->sensordata->sensor_name, "imx220") ||
 		table->size != 7 ||
 		table->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
@@ -62,14 +109,14 @@ static void quark_hal3_limit_imx220_preview(
 
 	frame = r[index[0]].reg_data << 8 | r[index[1]].reg_data;
 	exposure = r[index[2]].reg_data << 8 | r[index[3]].reg_data;
-	if (frame <= 2016 || !exposure || exposure > frame)
+	if (frame <= limit || !exposure || exposure > frame)
 		return;
 
-	pr_info_ratelimited("quark_hal3_imx220_preview_limit frame=%u exposure=%u\n",
-		frame, exposure);
-	exposure = min(exposure, 2012U);
-	r[index[0]].reg_data = 2016 >> 8;
-	r[index[1]].reg_data = 2016 & 0xff;
+	pr_info_ratelimited("quark_imx220_clamp frame=%u exposure=%u limit=%u\n",
+		frame, exposure, limit);
+	exposure = min(exposure, limit - 4U);
+	r[index[0]].reg_data = limit >> 8;
+	r[index[1]].reg_data = limit & 0xff;
 	r[index[2]].reg_data = exposure >> 8;
 	r[index[3]].reg_data = exposure & 0xff;
 }
@@ -489,6 +536,7 @@ int msm_sensor_power_up(struct msm_sensor_ctrl_t *s_ctrl)
 		return -EINVAL;
 	}
 
+	s_ctrl->quark_imx220_frame_limit = 0;
 	for (retry = 0; retry < 3; retry++) {
 		rc = msm_camera_power_up(power_info, s_ctrl->sensor_device_type,
 			sensor_i2c_client);
@@ -816,6 +864,7 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		quark_hal3_limit_imx220_preview(s_ctrl, &conf_array);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
 			s_ctrl->sensor_i2c_client, &conf_array);
+		quark_imx220_update_mode_timing(s_ctrl, &conf_array, rc);
 		kfree(reg_setting);
 		break;
 	}
