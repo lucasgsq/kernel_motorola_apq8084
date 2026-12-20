@@ -1389,6 +1389,14 @@ static int msm_cpp_cfg(struct cpp_device *cpp_dev,
 					new_frame->frame_id <= 6)
 				retry_limit = 32U;
 
+			/* The early flash shot can reach the offline JPEG stream
+			 * before the output buffer is queued. Keep the longer
+			 * retry budget local to that stream and frame type.
+			 */
+			if (buff_mgr_info.stream_id == 3 &&
+					new_frame->frame_type == MSM_CPP_OFFLINE_FRAME)
+				retry_limit = 48U;
+
 			while (rc == -EINVAL && retries < retry_limit) {
 				++retries;
 				usleep_range(2000, 2400);
