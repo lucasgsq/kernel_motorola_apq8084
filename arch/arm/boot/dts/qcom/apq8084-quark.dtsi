@@ -15,6 +15,11 @@
 #include "dsi-panel-mot-dummy-qhd-video.dtsi"
 #include "dsi-panel-mot-smd-QHD-cmd.dtsi"
 
+/* Use the LM3646 I2C trigger for still capture on Quark. */
+&lm3646_led_flash {
+	qcom,flash-type = <1>;
+};
+
 / {
 	model = "Motorola APQ 8084 Quark";
 	compatible = "qcom,apq8084-quark",
