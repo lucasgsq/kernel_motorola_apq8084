@@ -70,7 +70,12 @@ static void quark_imx220_update_mode_timing(
 	if (!height || frame < height + 4U)
 		return;
 
-	s_ctrl->quark_imx220_frame_limit = max(frame, 2016U);
+	if (height == 738U && frame == 786U)
+		s_ctrl->quark_imx220_frame_limit = 826U;
+	else if (height == 1476U && frame == 1632U)
+		s_ctrl->quark_imx220_frame_limit = frame;
+	else
+		s_ctrl->quark_imx220_frame_limit = max(frame, 2016U);
 	pr_info("quark_imx220_mode_timing height=%u nominal=%u limit=%u\n",
 		height, frame, (unsigned int)s_ctrl->quark_imx220_frame_limit);
 }
